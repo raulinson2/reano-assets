@@ -1,0 +1,101 @@
+name: Reano web health
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/reano-web-health.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reano-web-health
+  cancel-in-progress: false
+
+jobs:
+  public-get-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check eight public routes (GET only)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures
+          import json
+          import subprocess
+          import time
+          import xml.etree.ElementTree as ET
+
+          ORIGIN = 'https://www.reanotravel.com'
+          TARGETS = (
+              ('/', 200), ('/servicios', 200), ('/nosotros', 200),
+              ('/contacto', 200), ('/politica-de-privacidad', 200),
+              ('/robots.txt', 200), ('/sitemap.xml', 200),
+              ('/orion-smoke-missing-20261223', 404),
+          )
+          LIMIT = 2_000_000
+          TIMEOUT = 8
+          RETRIES = 2
+
+          def fetch(path):
+              # No redirects, cookies, credentials, forms or response-body logs.
+              # curl has a total request deadline; subprocess has a second bound.
+              command = [
+                  'curl', '--silent', '--show-error', '--request', 'GET',
+                  '--proto', '=https', '--connect-timeout', '6',
+                  '--max-time', str(TIMEOUT), '--max-filesize', str(LIMIT),
+                  '--retry', '0', '--noproxy', '*',
+                  '--user-agent', 'Reano-Public-Health/1.0',
+                  '--write-out', '\n%{http_code}', ORIGIN + path,
+              ]
+              result = subprocess.run(command, capture_output=True, timeout=TIMEOUT + 1)
+              if result.returncode:
+                  raise RuntimeError('curl_exit_' + str(result.returncode))
+              body, status = result.stdout.rsplit(b'\n', 1)
+              if len(body) > LIMIT:
+                  raise ValueError('response_too_large')
+              return int(status), body
+
+          def valid(path, expected, status, body):
+              if status != expected:
+                  return False
+              if path == '/robots.txt':
+                  return b'user-agent:' in body.lower()
+              if path == '/sitemap.xml':
+                  return ET.fromstring(body).tag.split('}')[-1] in ('urlset', 'sitemapindex')
+              return expected == 404 or b'<html' in body.lower()
+
+          def check(target, transport=fetch, pause=time.sleep):
+              path, expected = target
+              item = dict(path=path, expected_status=expected, ok=False)
+              for attempt in range(1, RETRIES + 2):
+                  item['attempts'] = attempt
+                  item.pop('error', None)
+                  try:
+                      status, body = transport(path)
+                      item.update(status=status, bytes=len(body), ok=valid(path, expected, status, body))
+                  except Exception as exc:
+                      item.update(ok=False, error=type(exc).__name__)
+                  if item['ok']:
+                      break
+                  if attempt <= RETRIES:
+                      pause(attempt)
+              return item
+
+          def main():
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  checks = list(pool.map(check, TARGETS))
+              for item in checks:
+                  print(json.dumps(item, sort_keys=True), flush=True)
+              passed = sum(item['ok'] for item in checks)
+              print(f'PUBLIC_GET_RESULT {passed}/8; retries<=2; timeout=8s; no submissions', flush=True)
+              return 0 if passed == len(TARGETS) else 1
+
+          if __name__ == '__main__':
+              raise SystemExit(main())
+          PY
